@@ -527,6 +527,37 @@
     const STORAGE_KEY = 'toeic990_fsrs5_state_v1';
     const DAY_MS = 86400000;
 
+    // Study-day rollover at 04:00 AM local time (standard in Anki / MaiMemo / Baicizhan)
+    // Ensures words scheduled "tomorrow" are immediately reviewable the next morning rather than waiting 24 exact hours.
+    function studyDayStartMs(ts = Date.now()) {
+      const d = new Date(ts);
+      if (d.getHours() < 4) d.setDate(d.getDate() - 1);
+      d.setHours(4, 0, 0, 0);
+      return d.getTime();
+    }
+
+    function studyDayEndMs(ts = Date.now()) {
+      const d = new Date(studyDayStartMs(ts));
+      d.setDate(d.getDate() + 1);
+      return d.getTime();
+    }
+
+    function addStudyDaysMs(baseTs, days) {
+      const d = new Date(studyDayStartMs(baseTs));
+      d.setDate(d.getDate() + days);
+      return d.getTime();
+    }
+
+    function isDueToday(card, nowMs = Date.now()) {
+      return Boolean(card && !card.mastered && card.state !== 'new' && card.due < studyDayEndMs(nowMs));
+    }
+
+    function daysUntilDue(dueMs, nowMs = Date.now()) {
+      const startToday = studyDayStartMs(nowMs);
+      const startDue = studyDayStartMs(dueMs);
+      return Math.round((startDue - startToday) / DAY_MS);
+    }
+
     // Deterministic Fisher-Yates shuffle indices (so 'shuffled' order is consistent across sessions)
     const SHUFFLED_IDS = (() => {
       const arr = VOCAB.map(v => v.i);
@@ -624,20 +655,22 @@
           } else if (grade === 2) {
             state = 'learning';
             intervalDays = Math.max(1, Math.round(this.nextInterval(s, desiredRetention) * 0.6));
-            dueMs = nowMs + intervalDays * DAY_MS;
+            dueMs = addStudyDaysMs(nowMs, intervalDays);
           } else {
             state = 'review';
             intervalDays = this.nextInterval(s, desiredRetention);
-            dueMs = nowMs + intervalDays * DAY_MS;
+            dueMs = addStudyDaysMs(nowMs, intervalDays);
           }
         } else {
-          const elapsedDays = Math.max(0, (nowMs - (card.lastReview || nowMs)) / DAY_MS);
+          const isSameStudyDay = studyDayStartMs(nowMs) === studyDayStartMs(card.lastReview || nowMs);
+          const rawElapsed = Math.max(0, (nowMs - (card.lastReview || nowMs)) / DAY_MS);
+          const elapsedDays = isSameStudyDay ? rawElapsed : Math.max(1, rawElapsed);
           const r = this.retrievability(elapsedDays, card.s);
           d = this.nextDifficulty(card.d, grade);
           reps = (card.reps || 0) + 1;
           lapses = (card.lapses || 0) + (grade === 1 ? 1 : 0);
 
-          if (elapsedDays < 1) {
+          if (isSameStudyDay) {
             s = this.shortTermStability(card.s, grade);
           } else if (grade === 1) {
             s = this.nextForgetStability(card.d, card.s, r);
@@ -655,18 +688,18 @@
             // Enforce monotonic ordering: Hard <= Good <= Easy
             if (grade === 2) {
               const goodIvl = this.nextInterval(
-                elapsedDays < 1 ? this.shortTermStability(card.s, 3) : this.nextRecallStability(card.d, card.s, r, 3),
+                isSameStudyDay ? this.shortTermStability(card.s, 3) : this.nextRecallStability(card.d, card.s, r, 3),
                 desiredRetention
               );
               intervalDays = Math.min(intervalDays, Math.max(1, Math.floor(goodIvl * 0.8)));
             } else if (grade === 4) {
               const goodIvl = this.nextInterval(
-                elapsedDays < 1 ? this.shortTermStability(card.s, 3) : this.nextRecallStability(card.d, card.s, r, 3),
+                isSameStudyDay ? this.shortTermStability(card.s, 3) : this.nextRecallStability(card.d, card.s, r, 3),
                 desiredRetention
               );
               intervalDays = Math.max(intervalDays, goodIvl + 1);
             }
-            dueMs = nowMs + intervalDays * DAY_MS;
+            dueMs = addStudyDaysMs(nowMs, intervalDays);
           }
         }
 
@@ -734,8 +767,8 @@
       }
     ];
 
-    function todayKey() {
-      const d = new Date();
+    function todayKey(ts = Date.now()) {
+      const d = new Date(studyDayStartMs(ts));
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     }
 
@@ -932,32 +965,32 @@
       return ids;
     }
 
-    // Upcoming learned words whose FSRS due date is still in the future, sorted by urgency (lowest retrievability / earliest due)
+    // Upcoming learned words whose FSRS due date is on a future study day, sorted by urgency (earliest due / lowest retrievability)
     function getEarlyReviewCandidates(limit = 15) {
       const now = Date.now();
+      const endToday = studyDayEndMs(now);
       const eligible = getEligibleWordIds();
       const inEarly = new Set(earlyReviewQueue);
       const list = [];
       for (const id of eligible) {
         const c = state.cards[id];
         if (!c || c.mastered || c.pendingToday || c.state === 'new') continue;
-        if (c.due > now && !inEarly.has(id)) {
+        if (c.due >= endToday && !inEarly.has(id)) {
           const elapsed = Math.max(0, (now - (c.lastReview || now)) / DAY_MS);
           const ret = FSRS5.retrievability(elapsed, c.s);
           list.push({ id, due: c.due, ret, s: c.s });
         }
       }
-      // Prioritize soonest due & lowest current retrievability
       list.sort((a, b) => (a.due - b.due) || (a.ret - b.ret));
       return list.slice(0, limit).map(x => x.id);
     }
 
     function countAllEarlyReviewAvailable() {
-      const now = Date.now();
+      const endToday = studyDayEndMs();
       let cnt = 0;
       for (const id of getEligibleWordIds()) {
         const c = state.cards[id];
-        if (c && !c.mastered && !c.pendingToday && c.state !== 'new' && c.due > now) cnt++;
+        if (c && !c.mastered && !c.pendingToday && c.state !== 'new' && c.due >= endToday) cnt++;
       }
       return cnt;
     }
@@ -979,7 +1012,7 @@
 
     function computeTodayQueues() {
       const now = Date.now();
-      const tKey = todayKey();
+      const tKey = todayKey(now);
       const eligible = getEligibleWordIds();
       const eligibleSet = new Set(eligible);
       const today = getTodayStats();
@@ -988,7 +1021,7 @@
       const pendingTodayIds = [];
       let pendingNewTodayCount = 0;
 
-      // 2. FSRS cross-day due review cards (excluding words already in pendingToday)
+      // 2. FSRS cross-day due review cards (due on or before today's study day — 04:00 AM rollover)
       const dueCards = [];
 
       for (const id of eligible) {
@@ -999,7 +1032,7 @@
           if (c.pendingStartedAsNew && c.pendingDay === tKey) {
             pendingNewTodayCount++;
           }
-        } else if (c.state !== 'new' && c.due <= now) {
+        } else if (isDueToday(c, now)) {
           dueCards.push({ id, due: c.due });
         }
       }
@@ -1350,10 +1383,10 @@
           nextCard.seenRelearnModes = [];
           relearnWaitMap.delete(word.i);
 
-          // If graduated from today's missed/relearn loop, strictly schedule for TOMORROW (第二天复习)!
+          // If graduated from today's missed/relearn loop, strictly schedule for TOMORROW (第二天复习, 04:00 AM rollover)!
           if (prev?.pendingToday || isRelearnToday) {
             nextCard.intervalDays = 1;
-            nextCard.due = now + DAY_MS;
+            nextCard.due = addStudyDaysMs(now, 1);
             outcomeType = isOverride ? 'passed' : 'relearn_graduated';
           } else if (isEarlyReview && prev) {
             // Early review safety: avoid over-inflating stability if reviewed very soon after last review
@@ -1362,8 +1395,9 @@
               nextCard.s = Number(Math.max(prev.s, Math.min(nextCard.s, prev.s * 1.15)).toFixed(3));
               nextCard.intervalDays = FSRS5.nextInterval(nextCard.s, state.plan.retention);
             }
-            nextCard.due = Math.max(prev.due, now + nextCard.intervalDays * DAY_MS);
-            nextCard.intervalDays = Math.max(1, Math.round((nextCard.due - now) / DAY_MS));
+            const calcDue = addStudyDaysMs(now, nextCard.intervalDays);
+            nextCard.due = Math.max(prev.due, calcDue);
+            nextCard.intervalDays = Math.max(1, daysUntilDue(nextCard.due, now));
             outcomeType = 'passed';
           } else {
             outcomeType = 'passed';
@@ -1710,7 +1744,7 @@
           statusHtml += `<span class="text-[var(--muted-foreground)]">仅剩最后1词</span>`;
         }
       } else if (isEarlyReview && cardSnapshot) {
-        const daysAhead = Math.max(1, Math.ceil((cardSnapshot.due - Date.now()) / DAY_MS));
+        const daysAhead = Math.max(1, daysUntilDue(cardSnapshot.due));
         statusHtml = `<span class="px-2 py-0.5 rounded-md font-medium tabular-nums" style="background:color-mix(in srgb,var(--chart-4) 15%,transparent);color:var(--chart-4)">提前复习 · 原定${daysAhead}天后</span>`;
       } else if (isNew) {
         statusHtml = `<span class="text-[var(--muted-foreground)]">新词</span>`;
@@ -2091,7 +2125,7 @@
       const now = Date.now();
       for (const c of Object.values(state.cards)) {
         if (!c || c.mastered || c.state === 'new') continue;
-        const diff = Math.max(0, Math.floor((c.due - now) / DAY_MS));
+        const diff = Math.max(0, daysUntilDue(c.due, now));
         if (diff < simDays) dailyRevArr[diff] += 1;
       }
 
@@ -2438,7 +2472,7 @@
       const now = Date.now();
       for (const c of cards) {
         if (!c || c.mastered || c.state === 'new') continue;
-        const diff = Math.max(0, Math.floor((c.due - now) / DAY_MS));
+        const diff = c.pendingToday ? 0 : Math.max(0, daysUntilDue(c.due, now));
         if (diff < 14) buckets[diff]++;
       }
       const maxB = Math.max(10, ...buckets);
